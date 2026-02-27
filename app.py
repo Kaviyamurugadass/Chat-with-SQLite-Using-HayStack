@@ -1,6 +1,8 @@
+import gradio as gr
+import pandas as pd
 import sqlite3
-import re
 import os
+import re
 from typing import Dict, List, Tuple
 
 class NLToSQLConverter:
@@ -143,17 +145,16 @@ ORDER BY total_hours DESC;"""
                     return f"SELECT AVG({hours_col}) as average_hours FROM {main_table};"
         
         # If no pattern matches, suggest some queries
-        return f"""I couldn't automatically convert your question to SQL. Here are the available columns in {main_table}:
-{', '.join(columns)}
+        return f"""-- I couldn't automatically convert your question to SQL. 
+-- Available columns in {main_table}: {', '.join(columns)}
+-- Try asking questions like:
+-- "Which age group had the highest absenteeism hours?"
+-- "What department has the most absences?"
+-- "Who are the top 10 employees with most absence hours?"
+-- "What are the most common reasons for absence?"
+-- "Show monthly absence trends"
 
-Try asking questions like:
-- "Which age group had the highest absenteeism hours?"
-- "What department has the most absences?"
-- "Who are the top 10 employees with most absence hours?"
-- "What are the most common reasons for absence?"
-- "Show monthly absence trends"
-
-Or you can write a direct SQL query starting with SELECT."""
+SELECT * FROM {main_table} LIMIT 5;"""
     
     def _find_column(self, keywords: List[str], columns: List[str]) -> str:
         """Find a column that matches any of the keywords"""
@@ -163,117 +164,383 @@ Or you can write a direct SQL query starting with SELECT."""
                     return col
         return None
 
-class DatabaseChat:
-    def __init__(self, db_path: str):
-        self.db_path = db_path
-        self.converter = NLToSQLConverter(db_path)
-        
-    def execute_query(self, query: str) -> str:
-        """Execute SQL query and return formatted results"""
-        try:
-            conn = sqlite3.connect(self.db_path)
-            cursor = conn.cursor()
-            
-            cursor.execute(query)
-            results = cursor.fetchall()
-            
-            # Get column names
-            column_names = [description[0] for description in cursor.description] if cursor.description else []
-            
-            if not results:
-                conn.close()
-                return "No results found."
-            
-            # Format results as a table
-            formatted_output = []
-            
-            # Add headers
-            if column_names:
-                header = " | ".join(f"{col:15}" for col in column_names)
-                formatted_output.append(header)
-                formatted_output.append("-" * len(header))
-            
-            # Add data rows (limit to first 20 rows for readability)
-            for i, row in enumerate(results[:20]):
-                formatted_row = " | ".join(f"{str(cell) if cell is not None else 'NULL':15}" for cell in row)
-                formatted_output.append(formatted_row)
-            
-            if len(results) > 20:
-                formatted_output.append(f"\n... and {len(results) - 20} more rows")
-            
-            conn.close()
-            return "\n".join(formatted_output)
-            
-        except sqlite3.Error as e:
-            return f"SQL Error: {str(e)}"
-        except Exception as e:
-            return f"Error: {str(e)}"
+# Initialize the converter
+nl_converter = None
+
+def initialize_converter():
+    """Initialize the NL to SQL converter"""
+    global nl_converter
+    if os.path.exists('absenteeism.db'):
+        nl_converter = NLToSQLConverter('absenteeism.db')
+
+def process_input(user_input, input_type):
+    """Process either natural language or SQL input"""
+    global nl_converter
     
-    def chat(self, user_input: str) -> Tuple[str, str]:
-        """Main chat function that returns both SQL and results"""
-        user_input = user_input.strip()
+    try:
+        # Check if database exists
+        if not os.path.exists('absenteeism.db'):
+            return "Error: Database file 'absenteeism.db' not found. Please run sql_lite.py first to create the database.", ""
         
-        # Check if it's already a SQL query
-        if user_input.upper().startswith('SELECT'):
+        # Initialize converter if not already done
+        if nl_converter is None:
+            initialize_converter()
+        
+        user_input = user_input.strip()
+        if not user_input:
+            return "Please enter a question or SQL query.", ""
+        
+        # Determine if input is SQL or natural language
+        is_sql = user_input.upper().startswith('SELECT')
+        
+        if input_type == "Natural Language" and not is_sql:
+            # Convert natural language to SQL
+            sql_query = nl_converter.convert_nl_to_sql(user_input)
+            generated_sql = sql_query
+        elif input_type == "SQL" and is_sql:
+            # Direct SQL input
             sql_query = user_input
-            generated = False
+            generated_sql = "Direct SQL query provided by user"
+        elif input_type == "Natural Language" and is_sql:
+            # User provided SQL in NL mode
+            sql_query = user_input
+            generated_sql = "SQL query detected in Natural Language mode"
         else:
-            sql_query = self.converter.convert_nl_to_sql(user_input)
-            generated = True
+            # NL input in SQL mode - convert it
+            sql_query = nl_converter.convert_nl_to_sql(user_input)
+            generated_sql = sql_query
         
         # Execute the query
-        results = self.execute_query(sql_query)
+        result = execute_sql_query(sql_query)
         
-        return sql_query, results, generated
+        return result, generated_sql
+        
+    except Exception as e:
+        return f"Error: {str(e)}", ""
 
-def main():
-    db_path = "absenteeism.db"
+def execute_sql_query(query):
+    """
+    Execute a SQL SELECT query on the absenteeism database
+    """
+    try:
+        # Check if database exists
+        if not os.path.exists('absenteeism.db'):
+            return "Error: Database file 'absenteeism.db' not found. Please run sql_lite.py first to create the database."
+        
+        # Validate query - only allow SELECT statements
+        query_stripped = query.strip().upper()
+        if not query_stripped.startswith('SELECT'):
+            return "Error: Only SELECT queries are allowed for security reasons."
+        
+        # Connect to database and execute query
+        conn = sqlite3.connect('absenteeism.db')
+        
+        # Execute query and get results
+        df = pd.read_sql_query(query, conn)
+        conn.close()
+        
+        if df.empty:
+            return "Query executed successfully but returned no results."
+        
+        return df
+        
+    except sqlite3.Error as e:
+        return f"SQL Error: {str(e)}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+def get_natural_language_examples():
+    """
+    Returns a list of natural language example questions
+    """
+    return [
+        "Which age group had the highest absenteeism hours?",
+        "What are the most common reasons for absence?",
+        "Who are the top 10 employees with most absence hours?",
+        "Show me monthly absence trends",
+        "What is the average absenteeism time?",
+        "Which day of the week has most absences?",
+        "How many total absence records are there?"
+    ]
+
+def get_sample_queries():
+    """
+    Returns a list of sample SQL queries for demonstration
+    """
+    return [
+        "SELECT * FROM absenteeism LIMIT 5;",
+        "SELECT AVG(Absenteeism_time_in_hours) as avg_absenteeism FROM absenteeism;",
+        "SELECT ID, Absenteeism_time_in_hours FROM absenteeism ORDER BY Absenteeism_time_in_hours DESC LIMIT 1;",
+        "SELECT COUNT(*) as disciplinary_failures FROM absenteeism WHERE Disciplinary_failure = 1;",
+        "SELECT Reason_for_absence, SUM(Absenteeism_time_in_hours) as total_hours FROM absenteeism GROUP BY Reason_for_absence ORDER BY total_hours DESC;",
+        "SELECT Month_of_absence, COUNT(*) as cases FROM absenteeism WHERE Month_of_absence > 0 GROUP BY Month_of_absence ORDER BY cases DESC;",
+        "SELECT * FROM absenteeism WHERE Transportation_expense > (SELECT AVG(Transportation_expense) FROM absenteeism);"
+    ]
+
+def load_sample_query(query):
+    """
+    Load a sample query into the text box
+    """
+    return query
+
+def load_sample_question(question):
+    """
+    Load a sample natural language question into the text box
+    """
+    return question
+    """
+    Get the database schema information
+    """
+    try:
+        if not os.path.exists('absenteeism.db'):
+            return "Database file not found. Please run sql_lite.py first."
+            
+        conn = sqlite3.connect('absenteeism.db')
+        cursor = conn.cursor()
+        
+        # Get table info
+        cursor.execute("PRAGMA table_info(absenteeism)")
+        columns = cursor.fetchall()
+        
+        # Get sample data
+        cursor.execute("SELECT * FROM absenteeism LIMIT 3")
+        sample_data = cursor.fetchall()
+        
+        conn.close()
+        
+        schema_info = "📋 **Database Schema - absenteeism table:**\n\n"
+        schema_info += "| Column Name | Data Type | Description |\n"
+        schema_info += "|------------|-----------|-------------|\n"
+        
+        for col in columns:
+            schema_info += f"| {col[1]} | {col[2]} | - |\n"
+        
+        schema_info += f"\n📊 **Total Columns:** {len(columns)}\n"
+        schema_info += f"**Sample Record Count:** {len(sample_data)}\n"
+        
+        return schema_info
+        
+    except Exception as e:
+        return f"Error getting schema: {str(e)}"
+
+# Create Gradio interface
+with gr.Blocks(title="AI-Powered SQL Database Query Interface - Absenteeism Data", theme=gr.themes.Soft()) as demo:
     
-    if not os.path.exists(db_path):
-        print(f"Error: Database file '{db_path}' not found!")
-        print("Please ensure the database file is in the same directory as this script.")
-        return
+    # Initialize converter on startup
+    initialize_converter()
     
-    chat_bot = DatabaseChat(db_path)
+    gr.Markdown("""
+    # 🤖 AI-Powered SQL Database Query Interface for Absenteeism Data
     
-    print("=" * 70)
-    print("🤖 DATABASE CHAT - Ask questions in natural language!")
-    print("=" * 70)
-    print("Examples:")
-    print("• Which age group had the highest absenteeism hours?")
-    print("• What department has the most absences?")
-    print("• Who are the top employees with most absence hours?")
-    print("• What are the most common reasons for absence?")
-    print("• Show me monthly trends")
-    print("\nOr type SQL queries directly. Type 'quit' to exit.")
-    print("=" * 70)
+    **🆕 NEW: Natural Language Support!** Ask questions in plain English or write SQL directly.
     
-    while True:
+    This interface allows you to:
+    - 💬 Ask questions in **natural language** (e.g., "Which age group has the most absences?")
+    - 🔍 Write **custom SQL queries** for advanced analysis
+    - 📊 View results in formatted tables with interactive features
+    
+    **⚠️ Security Note:** Only SELECT queries are allowed for safety.
+    """)
+    
+    with gr.Row():
+        with gr.Column(scale=2):
+            # Input type selector
+            input_type = gr.Radio(
+                choices=["Natural Language", "SQL"],
+                value="Natural Language",
+                label="Input Type",
+                info="Choose whether to ask in natural language or write SQL directly"
+            )
+            
+            # Query input
+            query_input = gr.Textbox(
+                label="Your Question or SQL Query",
+                placeholder="Ask a question like: 'Which age group has the highest absenteeism hours?' or write SQL",
+                lines=4,
+                value="Which age group had the highest absenteeism hours?"
+            )
+            
+            with gr.Row():
+                execute_btn = gr.Button("🚀 Execute Query", variant="primary", size="lg")
+                clear_btn = gr.Button("🗑️ Clear", variant="secondary")
+                schema_btn = gr.Button("📋 Show Schema", variant="secondary")
+        
+        with gr.Column(scale=1):
+            # Dynamic examples based on input type
+            with gr.Group():
+                gr.Markdown("### 💡 Example Questions")
+                
+                # Natural Language Examples
+                nl_examples = gr.Column(visible=True)
+                with nl_examples:
+                    nl_questions = get_natural_language_examples()
+                    for i, question in enumerate(nl_questions):
+                        gr.Button(
+                            f"❓ {question}",
+                            size="sm"
+                        ).click(
+                            fn=lambda q=question: q,
+                            outputs=query_input
+                        )
+                
+                # SQL Examples  
+                sql_examples = gr.Column(visible=False)
+                with sql_examples:
+                    sample_queries = get_sample_queries()
+                    for i, query in enumerate(sample_queries[:5]):
+                        gr.Button(
+                            f"📝 Query {i+1}: {query[:30]}..." if len(query) > 30 else f"📝 Query {i+1}",
+                            size="sm"
+                        ).click(
+                            fn=lambda q=query: q,
+                            outputs=query_input
+                        )
+    
+    # Generated SQL section (only visible when using NL)
+    generated_sql_output = gr.Code(
+        label="🔧 Generated SQL Query", 
+        language="sql",
+        visible=True,
+        interactive=False,
+        lines=3
+    )
+    
+    # Results section
+    gr.Markdown("## 📊 Query Results")
+    
+    with gr.Row():
+        results_output = gr.Dataframe(
+            label="Results",
+            interactive=False,
+            wrap=True
+        )
+    
+    # Information section
+    with gr.Row():
+        info_output = gr.Textbox(
+            label="Database Schema & Information",
+            lines=10,
+            interactive=False,
+            value="Click 'Show Schema' to view database structure or execute a query to see results."
+        )
+    
+    # Toggle examples based on input type
+    def toggle_examples(input_type):
+        if input_type == "Natural Language":
+            return (
+                gr.update(visible=True),   # nl_examples
+                gr.update(visible=False),  # sql_examples
+                gr.update(visible=True, label="🔧 Generated SQL Query"),   # generated_sql_output
+                "Which age group had the highest absenteeism hours?"  # query_input
+            )
+        else:
+            return (
+                gr.update(visible=False),  # nl_examples
+                gr.update(visible=True),   # sql_examples
+                gr.update(visible=False),  # generated_sql_output
+                "SELECT * FROM absenteeism LIMIT 5;"  # query_input
+            )
+    
+    input_type.change(
+        fn=toggle_examples,
+        inputs=input_type,
+        outputs=[nl_examples, sql_examples, generated_sql_output, query_input]
+    )
+    
+    # Sample questions section
+    gr.Markdown("""
+    ## 🎯 What You Can Ask
+    
+    **💬 Natural Language Examples:**
+    - "Which age group had the highest absenteeism hours?"
+    - "What are the most common reasons for absence?"
+    - "Who are the top 10 employees with most absence hours?"
+    - "Show me monthly absence trends"
+    - "What is the average absenteeism time?"
+    - "Which day of the week has most absences?"
+    
+    **🔍 SQL Query Examples:**
+    - Complex joins and subqueries
+    - Statistical analysis with GROUP BY
+    - Time-series analysis by month/day
+    - Employee performance comparisons
+    - Custom filtering and sorting
+    """)
+    
+    # Main execution function
+    def execute_main_query(user_input, input_type):
+        result, generated_sql = process_input(user_input, input_type)
+        
+        # Show generated SQL only for natural language inputs
+        if input_type == "Natural Language" and generated_sql and not generated_sql.startswith("Error"):
+            return result, generated_sql
+        else:
+            return result, ""
+    
+    # Event handlers
+    execute_btn.click(
+        fn=execute_main_query,
+        inputs=[query_input, input_type],
+        outputs=[results_output, generated_sql_output]
+    )
+    
+    clear_btn.click(
+        fn=lambda: "",
+        outputs=query_input
+    )
+    
+    def get_database_schema():
+        """
+        Get the database schema information
+        """
         try:
-            user_question = input("\n🗣️  Ask your question: ").strip()
+            if not os.path.exists('absenteeism.db'):
+                return "Database file not found. Please run sql_lite.py first."
+                
+            conn = sqlite3.connect('absenteeism.db')
+            cursor = conn.cursor()
             
-            if user_question.lower() in ['quit', 'exit', 'q']:
-                print("👋 Goodbye!")
-                break
+            # Get table info
+            cursor.execute("PRAGMA table_info(absenteeism)")
+            columns = cursor.fetchall()
             
-            if not user_question:
-                continue
+            # Get sample data
+            cursor.execute("SELECT * FROM absenteeism LIMIT 3")
+            sample_data = cursor.fetchall()
             
-            # Get SQL and results
-            sql_query, results, was_generated = chat_bot.chat(user_question)
+            conn.close()
             
-            if was_generated:
-                print(f"\n🔍 Generated SQL:")
-                print(f"   {sql_query}")
+            schema_info = "📋 **Database Schema - absenteeism table:**\n\n"
+            schema_info += "| Column Name | Data Type | Description |\n"
+            schema_info += "|------------|-----------|-------------|\n"
             
-            print(f"\n📊 Results:")
-            print(results)
+            for col in columns:
+                schema_info += f"| {col[1]} | {col[2]} | - |\n"
             
-        except KeyboardInterrupt:
-            print("\n\n👋 Goodbye!")
-            break
+            schema_info += f"\n📊 **Total Columns:** {len(columns)}\n"
+            schema_info += f"**Sample Record Count:** {len(sample_data)}\n"
+            
+            return schema_info
+            
         except Exception as e:
-            print(f"❌ Error: {str(e)}")
+            return f"Error getting schema: {str(e)}"
 
+    schema_btn.click(
+        fn=get_database_schema,
+        outputs=info_output
+    )
+
+# Launch the application
 if __name__ == "__main__":
-    main()
+    print("🚀 Starting AI-Powered SQL Database Query Interface...")
+    print("🤖 NEW: Natural Language to SQL conversion enabled!")
+    print("📁 Make sure 'absenteeism.db' exists in the current directory")
+    print("🔧 If not, run 'python sql_lite.py' first to create the database")
+    print("💬 You can now ask questions in plain English!")
+    
+    demo.launch(
+        server_name="127.0.0.1",
+        server_port=7860,
+        share=False,
+        debug=True
+    )
